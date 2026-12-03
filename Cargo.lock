@@ -2031,7 +2031,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "iris"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "agave-transaction-view",
  "anyhow",
