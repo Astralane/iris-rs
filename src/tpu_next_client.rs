@@ -1,11 +1,11 @@
 use crate::transaction_stats;
-use crate::websocket_node_address_service::FailFastWebsocketNodeAddressService;
+use crate::websocket_node_address_service::start_websocket_leader_updates;
 use anyhow::Context;
 use bitflags::bitflags;
 use bytes::Bytes;
 use metrics::{counter, gauge};
 use solana_client::nonblocking::rpc_client::RpcClient;
-use solana_sdk::signature::Keypair;
+use solana_keypair::Keypair;
 use solana_tpu_client_next::connection_workers_scheduler::WorkersBroadcaster;
 use solana_tpu_client_next::node_address_service::LeaderTpuCacheServiceConfig;
 use solana_tpu_client_next::{ClientBuilder, ClientError, SendTransactionStats};
@@ -93,19 +93,15 @@ pub fn spawn_tpu_client_next(
     let max_cache_size =
         NonZeroUsize::new(num_connections).context("num_connections must be greater than zero")?;
 
-    // Both WebsocketNodeAddressService::run and ClientBuilder::build spawn tasks
+    // Both the websocket leader updater and ClientBuilder::build spawn tasks
     // internally via tokio::spawn. Wrapping both in a single block_on provides
     // the async context they need without a separate enter() guard (which would
     // conflict with block_on's own context setup).
     tpu_client_rt.block_on(async {
-        let leader_updater = FailFastWebsocketNodeAddressService::run(
-            rpc.clone(),
-            ws_url,
-            tpu_cache_config,
-            cancel.clone(),
-        )
-        .await
-        .context("cannot create leader updater")?;
+        let leader_updater =
+            start_websocket_leader_updates(rpc.clone(), ws_url, tpu_cache_config, cancel.clone())
+                .await
+                .context("cannot create leader updater")?;
 
         let (sender, client) = ClientBuilder::new(Box::new(leader_updater))
             .runtime_handle(tpu_client_rt.clone())

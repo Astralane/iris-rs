@@ -4,7 +4,6 @@ use base64::Engine;
 use jsonrpsee::core::RpcResult;
 use solana_message::v1::MAX_TRANSACTION_SIZE;
 use solana_packet::PACKET_DATA_SIZE;
-use solana_sdk::bs58;
 use solana_transaction_status_client_types::TransactionBinaryEncoding;
 
 const MAX_BASE58_SIZE: usize = 1683; // Golden, bump if PACKET_DATA_SIZE changes

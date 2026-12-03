@@ -19,8 +19,8 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use rustls::crypto::CryptoProvider;
 use serde::{Deserialize, Serialize};
 use solana_client::nonblocking::rpc_client::RpcClient;
-use solana_sdk::pubkey::Pubkey;
-use solana_sdk::signature::{read_keypair_file, Keypair, Signer};
+use solana_keypair::{read_keypair, read_keypair_file, Keypair, Signer};
+use solana_pubkey::Pubkey;
 use solana_tpu_client_next::node_address_service::LeaderTpuCacheServiceConfig;
 use std::fmt::Debug;
 use std::net::SocketAddr;
@@ -115,6 +115,9 @@ enum CliCommand {
 }
 
 pub fn main() {
+    #[cfg(target_os = "linux")]
+    disable_process_core_dumps().expect("cannot disable core dumps before loading identity keys");
+
     let cli = Cli::parse();
     match cli.command {
         Some(CliCommand::SetIdentity { identity }) => {
@@ -124,6 +127,26 @@ pub fn main() {
         None => run().expect("server exited with error"),
     }
 }
+
+#[cfg(target_os = "linux")]
+fn disable_process_core_dumps() -> std::io::Result<()> {
+    // SAFETY: PR_SET_DUMPABLE takes an integer flag and no pointer arguments.
+    let disabled: libc::c_ulong = 0;
+    let result = unsafe {
+        libc::prctl(
+            libc::PR_SET_DUMPABLE,
+            disabled,
+            disabled,
+            disabled,
+            disabled,
+        )
+    };
+    if result == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn run_get_info(admin_addr: String) -> anyhow::Result<()> {
     #[derive(Serialize)]
     struct InfoResult {
@@ -160,7 +183,7 @@ fn run_update_identity(
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
         } else {
-            let keypair = solana_sdk::signature::read_keypair(&mut std::io::stdin())
+            let keypair = read_keypair(&mut std::io::stdin())
                 .map_err(|e| anyhow::anyhow!("Failed to read keypair from stdin: {}", e))?;
             println!("New validator identity: {}", keypair.pubkey());
             client
@@ -175,7 +198,7 @@ fn run_update_identity(
 }
 
 fn run() -> anyhow::Result<()> {
-    dotenv::dotenv().ok();
+    dotenvy::dotenv().ok();
     //for some reason ths is required to make rustls work
     CryptoProvider::install_default(rustls::crypto::ring::default_provider())
         .expect("Failed to install default crypto provider");

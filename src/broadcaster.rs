@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use metrics::{counter, gauge};
 use solana_client::nonblocking::rpc_client::RpcClient;
-use solana_sdk::pubkey::Pubkey;
+use solana_pubkey::Pubkey;
 use solana_tpu_client_next::connection_workers_scheduler::WorkersBroadcaster;
 use solana_tpu_client_next::workers_cache::{shutdown_worker, WorkersCache, WorkersCacheError};
 use solana_tpu_client_next::{ConnectionWorkersSchedulerError, WireTransaction};
@@ -188,9 +188,8 @@ pub mod test {
         let rpc = Arc::new(solana_client::nonblocking::rpc_client::RpcClient::new(
             "http://rpc:8899".to_string(),
         ));
-        let key =
-            solana_sdk::pubkey::Pubkey::from_str("4QXuzwHutRGjMHRfpGgZpaC9LEYR2wqVmLJBbPbK1zQo")
-                .unwrap();
+        let key = solana_pubkey::Pubkey::from_str("4QXuzwHutRGjMHRfpGgZpaC9LEYR2wqVmLJBbPbK1zQo")
+            .unwrap();
 
         let shield = crate::shield::YellowstoneShieldProvider::new(key, rpc);
         let blocked_ips = shield.get_blocked_identities().await.unwrap();

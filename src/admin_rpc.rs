@@ -2,9 +2,8 @@ use crate::rpc_server::invalid_request;
 use async_trait::async_trait;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::proc_macros::rpc;
-use solana_sdk::message::Address;
-use solana_sdk::pubkey::Pubkey;
-use solana_sdk::signature::{EncodableKey, Keypair, Signer};
+use solana_keypair::{EncodableKey, Keypair, Signer};
+use solana_pubkey::Pubkey;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -58,7 +57,7 @@ impl AdminRpcServer for AdminRpcImpl {
 }
 
 pub fn spawn_admin_rpc_server(
-    init_identity: Address,
+    init_identity: Pubkey,
     cancel: CancellationToken,
     bind_addr: SocketAddr,
     tpu_client: solana_tpu_client_next::Client,
