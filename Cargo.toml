@@ -4,17 +4,18 @@ version = "4.0.0"
 edition = "2021"
 
 [dependencies]
-solana-tpu-client-next = { version = "=4.3.2", features = ["agave-unstable-api", "websocket-node-address-service"] }
-solana-client = "=4.3.2"
-solana-transaction-status-client-types = { version = "=4.3.2", features = ["agave-unstable-api"] }
-solana-rpc-client-api = "=4.3.2"
-agave-transaction-view = "=6.0.0"
-solana-tls-utils = { version = "=4.3.2", features = ["agave-unstable-api"] }
-solana-streamer = { version = "=4.3.2", features = ["agave-unstable-api"] }
-solana-measure = { version = "=4.3.2", features = ["agave-unstable-api"] }
+solana-tpu-client-next = { version = "=4.4.2", features = ["agave-unstable-api"] }
+solana-client = "=4.4.2"
+solana-transaction-status-client-types = { version = "=4.4.2", features = ["agave-unstable-api"] }
+solana-rpc-client-api = "=4.4.2"
+agave-transaction-view = "=7.0.0"
+solana-tls-utils = { version = "=4.4.2", features = ["agave-unstable-api"] }
+solana-streamer = { version = "=4.4.2", features = ["agave-unstable-api"] }
+solana-measure = { version = "=4.4.2", features = ["agave-unstable-api"] }
 
-solana-sdk = "4.0.1"
-solana-message = "=4.5.0"
+solana-keypair = "4.0.1"
+solana-pubkey = { version = "4.4.0", features = ["borsh"] }
+solana-message = "=5.0.0"
 solana-packet = "=4.3.0"
 
 pem = "1.1.1"
@@ -30,11 +31,12 @@ anyhow = "1.0.91"
 tracing = "0.1.40"
 thiserror = "2.0.21"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
-dotenv = "0.15.0"
+dotenvy = "0.15.7"
 base64 = "0.22.1"
+bs58 = "0.5.1"
 metrics = "0.24.0"
 metrics-exporter-prometheus = "0.18.1"
-rustls = { version = "0.23.17", features = ["ring"] }
+rustls = { version = "0.23.46", features = ["ring"] }
 arc-swap = "1.7.1"
 async-trait = "0.1.88"
 futures-util = "0.3.34"
@@ -47,12 +49,15 @@ opentelemetry-appender-tracing = "0.30.1"
 tracing-log = "0.2.0"
 reqwest = "0.12.19"
 tower = "0.5.2"
-chrono = "0.4.42"
+time = { version = "0.3", features = ["parsing"] }
 mimalloc = "0.1.48"
-quinn = { package = "anza-quinn", version = "=0.11.11-rustsec20260339", features = ["ring"] }
+quinn = { package = "anza-quinn", version = "=0.11.12-agave4.4.2", features = ["ring"] }
 wincode = { version = "0.4.4", features = ["derive"] }
 bitflags = { version = "2.11.0" }
 core_affinity = "0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]

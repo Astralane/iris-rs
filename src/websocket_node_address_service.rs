@@ -1,13 +1,11 @@
 use anyhow::Context;
-use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use solana_client::nonblocking::{pubsub_client::PubsubClient, rpc_client::RpcClient};
 use solana_rpc_client_api::response::SlotUpdate;
-use solana_tpu_client_next::{
-    leader_updater::LeaderUpdater,
-    node_address_service::{LeaderTpuCacheServiceConfig, NodeAddressService, SlotEvent},
+use solana_tpu_client_next::node_address_service::{
+    LeaderTpuCacheServiceConfig, NodeAddressProvider, NodeAddressService, SlotEvent,
 };
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::{
     sync::mpsc::{self, error::SendTimeoutError, Sender},
@@ -20,53 +18,39 @@ use tracing::{error, info, warn};
 const WEBSOCKET_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const SLOT_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(100);
 
-pub struct FailFastWebsocketNodeAddressService {
-    service: NodeAddressService,
-    websocket_task: Option<JoinHandle<()>>,
-}
+pub async fn start_websocket_leader_updates(
+    rpc_client: Arc<RpcClient>,
+    websocket_url: String,
+    config: LeaderTpuCacheServiceConfig,
+    cancel: CancellationToken,
+) -> anyhow::Result<NodeAddressProvider> {
+    let leader_updates_cancel = cancel.child_token();
+    let startup_guard = leader_updates_cancel.clone().drop_guard();
+    let (slot_events, websocket_task) =
+        spawn_websocket_slot_event_stream(websocket_url, leader_updates_cancel.clone());
+    let (leader_provider, mut node_address_service) = NodeAddressService::run(
+        rpc_client,
+        slot_events,
+        config,
+        leader_updates_cancel.clone(),
+    )
+    .await
+    .context("cannot start node address service")?;
+    startup_guard.disarm();
 
-impl FailFastWebsocketNodeAddressService {
-    pub async fn run(
-        rpc_client: Arc<RpcClient>,
-        websocket_url: String,
-        config: LeaderTpuCacheServiceConfig,
-        cancel: CancellationToken,
-    ) -> anyhow::Result<Self> {
-        let (slot_events, websocket_task) =
-            websocket_slot_event_stream(websocket_url, cancel.clone());
-        let service = NodeAddressService::run(rpc_client, slot_events, config, cancel)
-            .await
-            .context("cannot start node address service")?;
-
-        Ok(Self {
-            service,
-            websocket_task: Some(websocket_task),
-        })
-    }
-
-    async fn shutdown(&mut self) -> anyhow::Result<()> {
-        self.service.shutdown().await?;
-        if let Some(handle) = self.websocket_task.take() {
-            handle.await.context("websocket task panicked")?;
+    tokio::spawn(async move {
+        leader_updates_cancel.cancelled().await;
+        if let Err(error) = node_address_service.shutdown().await {
+            error!(?error, "failed to shut down node address service");
         }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl LeaderUpdater for FailFastWebsocketNodeAddressService {
-    fn next_leaders(&mut self, lookahead_leaders: usize) -> Vec<SocketAddr> {
-        self.service.next_leaders(lookahead_leaders)
-    }
-
-    async fn stop(&mut self) {
-        if let Err(error) = self.shutdown().await {
-            error!(?error, "failed to shut down websocket node address service");
+        if let Err(error) = websocket_task.await {
+            error!(?error, "failed to join slot-update websocket task");
         }
-    }
+    });
+    Ok(leader_provider)
 }
 
-fn websocket_slot_event_stream(
+fn spawn_websocket_slot_event_stream(
     websocket_url: String,
     cancel: CancellationToken,
 ) -> (ReceiverStream<SlotEvent>, JoinHandle<()>) {

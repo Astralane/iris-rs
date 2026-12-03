@@ -10,9 +10,9 @@ use quinn::{
     ServerConfig, VarInt,
 };
 use rustls::KeyLogFile;
+use solana_keypair::Keypair;
 use solana_measure::measure_us;
 use solana_message::v1::MAX_TRANSACTION_SIZE;
-use solana_sdk::signature::Keypair;
 use solana_streamer::nonblocking::quic::ALPN_TPU_PROTOCOL_ID;
 use solana_streamer::quic::{QuicServerError, QUIC_MAX_TIMEOUT};
 use solana_tls_utils::{new_dummy_x509_certificate, tls_server_config_builder};

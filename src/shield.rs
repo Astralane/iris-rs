@@ -1,7 +1,7 @@
 use anyhow::Context;
 use borsh::{BorshDeserialize, BorshSerialize};
 use solana_client::nonblocking::rpc_client::RpcClient;
-use solana_sdk::pubkey::Pubkey;
+use solana_pubkey::Pubkey;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing::warn;
@@ -45,8 +45,11 @@ impl Policy {
     pub fn try_deserialize_identities(data: &[u8]) -> Vec<Pubkey> {
         let identities_data = &data[Policy::LEN..];
         identities_data
-            .chunks_exact(32)
-            .filter_map(|chunk| Pubkey::try_from_slice(chunk).ok())
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .copied()
+            .map(Pubkey::new_from_array)
             .collect::<Vec<Pubkey>>()
     }
 }
@@ -72,8 +75,11 @@ impl PolicyV2 {
     pub fn try_deserialize_identities(data: &[u8]) -> Vec<Pubkey> {
         let identities_data = &data[PolicyV2::LEN..];
         identities_data
-            .chunks_exact(32)
-            .filter_map(|chunk| Pubkey::try_from_slice(chunk).ok())
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .copied()
+            .map(Pubkey::new_from_array)
             .collect::<Vec<Pubkey>>()
     }
 }
@@ -156,9 +162,8 @@ pub mod test {
     #[tokio::test]
     pub async fn test_get_identities_for_key() {
         let rpc_provider = Arc::new(RpcClient::new("http://rpc:8899".to_string()));
-        let key =
-            solana_sdk::pubkey::Pubkey::from_str("8LXyNpkdnCKCCaUWBku1wD2B1HHaZ41FRgFEN6jNmytv")
-                .unwrap();
+        let key = solana_pubkey::Pubkey::from_str("8LXyNpkdnCKCCaUWBku1wD2B1HHaZ41FRgFEN6jNmytv")
+            .unwrap();
         let provider = super::YellowstoneShieldProvider::new(key, rpc_provider);
         let identities = provider.get_blocked_identities().await.unwrap();
         assert!(!identities.is_empty());
