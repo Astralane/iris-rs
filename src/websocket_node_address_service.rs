@@ -5,11 +5,12 @@ use solana_rpc_client_api::response::SlotUpdate;
 use solana_tpu_client_next::node_address_service::{
     LeaderTpuCacheServiceConfig, NodeAddressProvider, NodeAddressService, SlotEvent,
 };
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::{
     sync::mpsc::{self, error::SendTimeoutError, Sender},
     task::JoinHandle,
+    time::{sleep_until, Instant},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +18,7 @@ use tracing::{error, info, warn};
 
 const WEBSOCKET_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const SLOT_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(100);
+const LEADER_TELEMETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 pub async fn start_websocket_leader_updates(
     rpc_client: Arc<RpcClient>,
@@ -73,46 +75,48 @@ async fn run_websocket_subscription(
     sender: Sender<SlotEvent>,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let pubsub_client = PubsubClient::new(websocket_url)
-        .await
-        .context("cannot connect to slot-update websocket")?;
-    let (mut notifications, unsubscribe) = pubsub_client
-        .slot_updates_subscribe()
-        .await
-        .context("cannot subscribe to slot updates")?;
+    let startup = Instant::now();
+    let Some(pubsub_client) = await_websocket_startup(
+        PubsubClient::new(websocket_url),
+        &cancel,
+        startup + WEBSOCKET_STALL_TIMEOUT,
+    )
+    .await
+    .context("cannot connect to slot-update websocket")?
+    else {
+        return Ok(());
+    };
+    let Some((mut notifications, unsubscribe)) = await_websocket_startup(
+        pubsub_client.slot_updates_subscribe(),
+        &cancel,
+        startup + WEBSOCKET_STALL_TIMEOUT,
+    )
+    .await
+    .context("cannot subscribe to slot updates")?
+    else {
+        return Ok(());
+    };
 
-    loop {
-        let Some(update) =
-            next_notification(&mut notifications, &cancel, WEBSOCKET_STALL_TIMEOUT).await?
-        else {
-            break;
-        };
-
-        // Every raw websocket notification resets the watchdog. Only the slot
-        // updates needed for leader tracking are forwarded to the cache.
-        let Some(event) = map_websocket_update_to_slot_event(update) else {
-            continue;
-        };
-
-        match sender.send_timeout(event, SLOT_EVENT_SEND_TIMEOUT).await {
-            Ok(()) => {}
-            Err(SendTimeoutError::Closed(_)) if cancel.is_cancelled() => break,
-            Err(SendTimeoutError::Closed(_)) => {
-                anyhow::bail!("slot-event consumer unexpectedly stopped")
-            }
-            Err(SendTimeoutError::Timeout(_)) => {
-                warn!("slot-event consumer is not keeping up");
-            }
-        }
-    }
+    forward_leader_slot_events(
+        &mut notifications,
+        &sender,
+        &cancel,
+        startup,
+        WEBSOCKET_STALL_TIMEOUT,
+    )
+    .await?;
 
     // The notification stream borrows the client and must be dropped first.
     drop(notifications);
-    unsubscribe().await;
-    pubsub_client
-        .shutdown()
-        .await
-        .context("cannot shut down slot-update websocket")?;
+    let shutdown = async {
+        unsubscribe().await;
+        pubsub_client.shutdown().await
+    };
+    match tokio::time::timeout(Duration::from_secs(5), shutdown).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!(?error, "cannot shut down slot-update websocket"),
+        Err(_) => warn!("timed out shutting down slot-update websocket"),
+    }
     info!("slot-update websocket stopped");
     Ok(())
 }
@@ -121,25 +125,77 @@ async fn run_websocket_subscription(
 enum NotificationError {
     #[error("slot-update websocket subscription ended")]
     Closed,
-    #[error("slot-update websocket received no events for {0:?}")]
+    #[error("no leader slot event delivered for {0:?}")]
     Stalled(Duration),
 }
 
-async fn next_notification<S, T>(
-    notifications: &mut S,
+async fn await_websocket_startup<T, E>(
+    startup: impl Future<Output = Result<T, E>>,
     cancel: &CancellationToken,
-    stall_timeout: Duration,
-) -> Result<Option<T>, NotificationError>
+    deadline: Instant,
+) -> anyhow::Result<Option<T>>
 where
-    S: Stream<Item = T> + Unpin,
+    E: std::error::Error + Send + Sync + 'static,
 {
     tokio::select! {
+        biased;
         _ = cancel.cancelled() => Ok(None),
-        result = tokio::time::timeout(stall_timeout, notifications.next()) => {
-            match result {
-                Ok(Some(notification)) => Ok(Some(notification)),
-                Ok(None) => Err(NotificationError::Closed),
-                Err(_) => Err(NotificationError::Stalled(stall_timeout)),
+        _ = sleep_until(deadline) => anyhow::bail!("slot-update websocket startup timed out"),
+        result = startup => Ok(Some(result?)),
+    }
+}
+
+async fn forward_leader_slot_events(
+    notifications: &mut (impl Stream<Item = SlotUpdate> + Unpin),
+    sender: &Sender<SlotEvent>,
+    cancel: &CancellationToken,
+    startup: Instant,
+    stall_timeout: Duration,
+) -> anyhow::Result<()> {
+    let mut last_delivery = startup;
+    let mut last_delivered_slot = None;
+    let stall_deadline = sleep_until(last_delivery + stall_timeout);
+    tokio::pin!(stall_deadline);
+    let mut age_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut telemetry_tick = tokio::time::interval_at(
+        startup + LEADER_TELEMETRY_INTERVAL,
+        LEADER_TELEMETRY_INTERVAL,
+    );
+    telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let event_age = metrics::gauge!("iris_leader_slot_event_age_seconds");
+    loop {
+        // A continuously ready stream must yield so Tokio can advance the watchdog.
+        tokio::task::consume_budget().await;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            _ = &mut stall_deadline => return Err(NotificationError::Stalled(stall_timeout).into()),
+            _ = age_tick.tick() => event_age.set(last_delivery.elapsed().as_secs_f64()),
+            _ = telemetry_tick.tick() => {
+                info!(
+                    iris_leader_slot_event_age_seconds = last_delivery.elapsed().as_secs_f64(),
+                    last_delivered_slot,
+                    watchdog_timeout_seconds = stall_timeout.as_secs(),
+                    "leader slot telemetry"
+                );
+            }
+            notification = notifications.next() => {
+                let update = notification.ok_or(NotificationError::Closed)?;
+                let Some(event) = map_websocket_update_to_slot_event(update) else {
+                    continue;
+                };
+                let slot = event.slot();
+                match sender.send_timeout(event, SLOT_EVENT_SEND_TIMEOUT).await {
+                    Ok(()) => {
+                        last_delivered_slot = Some(slot);
+                        last_delivery = Instant::now();
+                        stall_deadline.as_mut().reset(last_delivery + stall_timeout);
+                        event_age.set(0.0);
+                    }
+                    Err(SendTimeoutError::Closed(_)) if cancel.is_cancelled() => return Ok(()),
+                    Err(SendTimeoutError::Closed(_)) => anyhow::bail!("slot-event consumer unexpectedly stopped"),
+                    Err(SendTimeoutError::Timeout(_)) => warn!("slot-event consumer is not keeping up"),
+                }
             }
         }
     }
@@ -157,49 +213,153 @@ fn map_websocket_update_to_slot_event(update: SlotUpdate) -> Option<SlotEvent> {
 mod tests {
     use super::*;
     use futures_util::stream;
+    use tracing::instrument::WithSubscriber;
 
-    #[tokio::test]
-    async fn notification_is_returned_before_deadline() {
-        let mut notifications = stream::iter([42]);
+    #[tokio::test(start_paused = true)]
+    async fn quiet_leader_feed_logs_the_last_delivered_slot_and_age() {
+        use opentelemetry::logs::AnyValue;
+        use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
+        use opentelemetry_sdk::logs::{InMemoryLogExporter, SdkLoggerProvider};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let exporter = InMemoryLogExporter::default();
+        let provider = SdkLoggerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber =
+            tracing_subscriber::registry().with(OpenTelemetryTracingBridge::new(&provider));
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut notifications = stream::iter([SlotUpdate::Completed {
+            slot: 42,
+            timestamp: 0,
+        }])
+        .chain(stream::pending());
         let cancel = CancellationToken::new();
-
-        let result =
-            next_notification(&mut notifications, &cancel, Duration::from_millis(20)).await;
-
-        assert_eq!(result, Ok(Some(42)));
+        let forward = forward_leader_slot_events(
+            &mut notifications,
+            &sender,
+            &cancel,
+            Instant::now(),
+            WEBSOCKET_STALL_TIMEOUT,
+        )
+        .with_subscriber(subscriber);
+        tokio::select! {
+            result = forward => result.unwrap(),
+            _ = tokio::time::sleep(LEADER_TELEMETRY_INTERVAL + Duration::from_millis(1)) => {}
+        }
+        let logs = exporter.get_emitted_logs().unwrap();
+        assert_eq!(logs.len(), 1);
+        let attributes = || logs[0].record.attributes_iter();
+        assert!(attributes().any(
+            |(key, value)| key.as_str() == "last_delivered_slot" && *value == AnyValue::Int(42)
+        ));
+        assert!(attributes().any(|(key, value)| key.as_str()
+            == "iris_leader_slot_event_age_seconds"
+            && *value == AnyValue::Double(5.0)));
     }
 
     #[tokio::test]
-    async fn cancellation_is_not_a_failure() {
-        let mut notifications = stream::pending::<()>();
+    async fn startup_timeout_and_cancellation_cover_pending_handshakes() {
+        let cancel = CancellationToken::new();
+        let pending_handshake = || std::future::pending::<std::io::Result<()>>();
+        let deadline = Instant::now() + Duration::from_millis(10);
+        assert!(
+            await_websocket_startup(pending_handshake(), &cancel, deadline)
+                .await
+                .is_err()
+        );
+        cancel.cancel();
+        assert_eq!(
+            await_websocket_startup(pending_handshake(), &cancel, deadline)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_over_subscription_closure() {
+        let (sender, _receiver) = mpsc::channel(1);
         let cancel = CancellationToken::new();
         cancel.cancel();
-
-        let result =
-            next_notification(&mut notifications, &cancel, Duration::from_millis(20)).await;
-
-        assert_eq!(result, Ok(None));
+        forward_leader_slot_events(
+            &mut stream::empty(),
+            &sender,
+            &cancel,
+            Instant::now(),
+            WEBSOCKET_STALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn closed_subscription_is_a_failure() {
-        let mut notifications = stream::empty::<()>();
-        let cancel = CancellationToken::new();
-
-        let result =
-            next_notification(&mut notifications, &cancel, Duration::from_millis(20)).await;
-
-        assert_eq!(result, Err(NotificationError::Closed));
+        let (sender, _receiver) = mpsc::channel(1);
+        let error = forward_leader_slot_events(
+            &mut stream::empty(),
+            &sender,
+            &CancellationToken::new(),
+            Instant::now(),
+            WEBSOCKET_STALL_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&NotificationError::Closed));
     }
 
     #[tokio::test]
-    async fn silent_subscription_stalls() {
-        let mut notifications = stream::pending::<()>();
-        let cancel = CancellationToken::new();
+    async fn unrelated_notifications_cannot_keep_stale_leaders_alive() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut notifications = stream::repeat_with(|| SlotUpdate::Root {
+            slot: 42,
+            timestamp: 0,
+        });
         let timeout = Duration::from_millis(10);
+        let error = forward_leader_slot_events(
+            &mut notifications,
+            &sender,
+            &CancellationToken::new(),
+            Instant::now(),
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&NotificationError::Stalled(timeout))
+        );
+    }
 
-        let result = next_notification(&mut notifications, &cancel, timeout).await;
-
-        assert_eq!(result, Err(NotificationError::Stalled(timeout)));
+    #[tokio::test]
+    async fn leader_events_reach_the_cache_before_a_silent_stream_stalls() {
+        let (sender, mut receiver) = mpsc::channel(2);
+        let mut notifications = stream::iter([
+            SlotUpdate::FirstShredReceived {
+                slot: 42,
+                timestamp: 0,
+            },
+            SlotUpdate::Completed {
+                slot: 42,
+                timestamp: 0,
+            },
+        ])
+        .chain(stream::pending());
+        let timeout = Duration::from_millis(20);
+        let error = forward_leader_slot_events(
+            &mut notifications,
+            &sender,
+            &CancellationToken::new(),
+            Instant::now(),
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&NotificationError::Stalled(timeout))
+        );
+        assert!(matches!(receiver.try_recv(), Ok(SlotEvent::Start(42))));
+        assert!(matches!(receiver.try_recv(), Ok(SlotEvent::End(42))));
     }
 }
