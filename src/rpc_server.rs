@@ -64,7 +64,7 @@ impl IrisRpcServer for IrisRpcServerImpl {
             }
         };
         let tx_view =
-            TransactionView::try_new_unsanitized(wire_transaction.as_ref()).map_err(|e| {
+            TransactionView::try_new_unsanitized(wire_transaction.as_slice()).map_err(|e| {
                 transaction_stats::record_json_rpc_invalid();
                 counter!("iris_error", "type" => "cannot_deserialize_transaction").increment(1);
                 error!("cannot deserialize transaction: {:?}", e);
