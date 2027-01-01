@@ -18,6 +18,7 @@ use tracing::{error, info, warn};
 
 const WEBSOCKET_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const SLOT_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(100);
+const LEADER_TELEMETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 pub async fn start_websocket_leader_updates(
     rpc_client: Arc<RpcClient>,
@@ -152,9 +153,15 @@ async fn forward_leader_slot_events(
     stall_timeout: Duration,
 ) -> anyhow::Result<()> {
     let mut last_delivery = startup;
+    let mut last_delivered_slot = None;
     let stall_deadline = sleep_until(last_delivery + stall_timeout);
     tokio::pin!(stall_deadline);
     let mut age_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut telemetry_tick = tokio::time::interval_at(
+        startup + LEADER_TELEMETRY_INTERVAL,
+        LEADER_TELEMETRY_INTERVAL,
+    );
+    telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let event_age = metrics::gauge!("iris_leader_slot_event_age_seconds");
     loop {
         // A continuously ready stream must yield so Tokio can advance the watchdog.
@@ -164,13 +171,23 @@ async fn forward_leader_slot_events(
             _ = cancel.cancelled() => return Ok(()),
             _ = &mut stall_deadline => return Err(NotificationError::Stalled(stall_timeout).into()),
             _ = age_tick.tick() => event_age.set(last_delivery.elapsed().as_secs_f64()),
+            _ = telemetry_tick.tick() => {
+                info!(
+                    iris_leader_slot_event_age_seconds = last_delivery.elapsed().as_secs_f64(),
+                    last_delivered_slot,
+                    watchdog_timeout_seconds = stall_timeout.as_secs(),
+                    "leader slot telemetry"
+                );
+            }
             notification = notifications.next() => {
                 let update = notification.ok_or(NotificationError::Closed)?;
                 let Some(event) = map_websocket_update_to_slot_event(update) else {
                     continue;
                 };
+                let slot = event.slot();
                 match sender.send_timeout(event, SLOT_EVENT_SEND_TIMEOUT).await {
                     Ok(()) => {
+                        last_delivered_slot = Some(slot);
                         last_delivery = Instant::now();
                         stall_deadline.as_mut().reset(last_delivery + stall_timeout);
                         event_age.set(0.0);
@@ -196,6 +213,50 @@ fn map_websocket_update_to_slot_event(update: SlotUpdate) -> Option<SlotEvent> {
 mod tests {
     use super::*;
     use futures_util::stream;
+    use tracing::instrument::WithSubscriber;
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_leader_feed_logs_the_last_delivered_slot_and_age() {
+        use opentelemetry::logs::AnyValue;
+        use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
+        use opentelemetry_sdk::logs::{InMemoryLogExporter, SdkLoggerProvider};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let exporter = InMemoryLogExporter::default();
+        let provider = SdkLoggerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber =
+            tracing_subscriber::registry().with(OpenTelemetryTracingBridge::new(&provider));
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut notifications = stream::iter([SlotUpdate::Completed {
+            slot: 42,
+            timestamp: 0,
+        }])
+        .chain(stream::pending());
+        let cancel = CancellationToken::new();
+        let forward = forward_leader_slot_events(
+            &mut notifications,
+            &sender,
+            &cancel,
+            Instant::now(),
+            WEBSOCKET_STALL_TIMEOUT,
+        )
+        .with_subscriber(subscriber);
+        tokio::select! {
+            result = forward => result.unwrap(),
+            _ = tokio::time::sleep(LEADER_TELEMETRY_INTERVAL + Duration::from_millis(1)) => {}
+        }
+        let logs = exporter.get_emitted_logs().unwrap();
+        assert_eq!(logs.len(), 1);
+        let attributes = || logs[0].record.attributes_iter();
+        assert!(attributes().any(
+            |(key, value)| key.as_str() == "last_delivered_slot" && *value == AnyValue::Int(42)
+        ));
+        assert!(attributes().any(|(key, value)| key.as_str()
+            == "iris_leader_slot_event_age_seconds"
+            && *value == AnyValue::Double(5.0)));
+    }
 
     #[tokio::test]
     async fn startup_timeout_and_cancellation_cover_pending_handshakes() {

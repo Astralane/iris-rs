@@ -56,6 +56,10 @@ wincode = { version = "0.4.4", features = ["derive"] }
 bitflags = { version = "2.11.0" }
 core_affinity = "0.8"
 
+[dev-dependencies]
+opentelemetry_sdk = { version = "0.30.0", features = ["testing"] }
+tokio = { version = "1.40.0", features = ["test-util"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
